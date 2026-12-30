@@ -96,6 +96,16 @@ async function getAgentName(agentId) {
   return agentId;
 }
 
+// Claude kan een thinking-blok vóór de tekst sturen, dus nooit content[0] gebruiken.
+function haalTekst(data, label) {
+  const tekst = ((data && data.content) || []).filter(b => b.type === 'text').map(b => b.text).join('').trim();
+  if (!tekst) {
+    console.error('[' + label + '] geen tekst van Claude:', JSON.stringify({ stop_reason: data && data.stop_reason, error: data && data.error }));
+    throw new Error('Geen tekst ontvangen van Claude');
+  }
+  return tekst;
+}
+
 async function vertaalNaarNederlands(tekst) {
   const response = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
@@ -165,7 +175,7 @@ async function maakSamenvatting(comments) {
     },
     body: JSON.stringify({
       model: 'claude-sonnet-5-5',
-      max_tokens: 500,
+      max_tokens: 2000,
       messages: [{
         role: 'user',
         content: 'Maak een korte samenvatting van dit gesprek in maximaal 5 opsommingspunten. Gebruik het formaat "- punt". Geef alleen de opsommingspunten terug, geen inleiding of afsluiting.\n\n' + gesprek
@@ -173,7 +183,7 @@ async function maakSamenvatting(comments) {
     })
   });
   const data = await response.json();
-  return data.content[0].text.trim();
+  return haalTekst(data, 'samenvatting');
 }
 
 // Async endpoints voor vertaling en samenvatting (worden client-side aangeroepen)
@@ -198,8 +208,12 @@ app.get('/async/samenvatting/:id', async (req, res) => {
   const commentsData = await commentsResponse.json();
   const publiciekeComments = (commentsData.comments || []).filter(c => c.public);
   if (publiciekeComments.length <= 3) return res.json({ samenvatting: null });
-  const samenvatting = await maakSamenvatting(publiciekeComments);
-  res.json({ samenvatting });
+  try {
+    res.json({ samenvatting: await maakSamenvatting(publiciekeComments) });
+  } catch(e) {
+    console.error('[samenvatting] mislukt:', e.message);
+    res.json({ samenvatting: null });
+  }
 });
 
 app.get('/ticket/:id', async (req, res) => {
@@ -732,6 +746,7 @@ app.get('/ticket/:id', async (req, res) => {
             </button>
             <span class="laden-tekst" id="laden">Claude past aan…</span>
           </div>
+          <div class="feedback feedback-fout" id="instructie-fout" style="margin:8px 0 0"></div>
         </div>
 
       </div>
@@ -844,6 +859,12 @@ app.get('/ticket/:id', async (req, res) => {
     // Start async laden zodra pagina klaar is
     document.addEventListener('DOMContentLoaded', laadAsync);
 
+    function toonInstructieFout(tekst) {
+      const el = document.getElementById('instructie-fout');
+      el.textContent = tekst || '';
+      el.style.display = tekst ? 'block' : 'none';
+    }
+
     async function genereerConcept() {
       const instructie = document.getElementById('instructie').value.trim();
       if (!instructie) {
@@ -853,6 +874,7 @@ app.get('/ticket/:id', async (req, res) => {
       }
       const btn = document.getElementById('btn-genereer');
       const spinner = document.getElementById('spinner-genereer');
+      toonInstructieFout('');
       btn.disabled = true;
       spinner.style.display = 'inline-block';
       btn.childNodes[btn.childNodes.length - 1].textContent = ' Genereren…';
@@ -873,14 +895,23 @@ app.get('/ticket/:id', async (req, res) => {
           document.getElementById('actierij').style.display = 'flex';
           document.getElementById('instructie').value = '';
           vertaalConcept(data.antwoord);
+        } else {
+          toonInstructieFout(data.fout || 'Er kwam geen concept terug. Probeer het opnieuw.');
         }
-      } catch(e) {}
+      } catch(e) {
+        toonInstructieFout('Er ging iets mis. Probeer het opnieuw.');
+      }
 
       btn.disabled = false;
+      btn.childNodes[btn.childNodes.length - 1].textContent = ' Genereer concept';
       spinner.style.display = 'none';
     }
 
     async function aanpassen() {
+      // Nog geen concept (geel scherm): dan valt er niets aan te passen, dus genereren
+      const needsInput = document.getElementById('needs-input-modus');
+      if (needsInput && needsInput.style.display !== 'none') return genereerConcept();
+
       const instructie = document.getElementById('instructie').value.trim();
       const huidigAntwoord = document.getElementById('reply').value;
       if (!instructie) {
@@ -890,6 +921,7 @@ app.get('/ticket/:id', async (req, res) => {
       const btn = document.getElementById('btn-aanpassen');
       const spinner = document.getElementById('spinner-aanpassen');
       const laden = document.getElementById('laden');
+      toonInstructieFout('');
       btn.disabled = true;
       spinner.style.display = 'inline-block';
       laden.style.display = 'inline';
@@ -909,8 +941,12 @@ app.get('/ticket/:id', async (req, res) => {
           document.getElementById('reply').value = data.antwoord;
           document.getElementById('instructie').value = '';
           vertaalConcept(data.antwoord);
+        } else {
+          toonInstructieFout(data.fout || 'Er kwam geen concept terug. Probeer het opnieuw.');
         }
-      } catch(e) {}
+      } catch(e) {
+        toonInstructieFout('Er ging iets mis. Probeer het opnieuw.');
+      }
 
       btn.disabled = false;
       spinner.style.display = 'none';
@@ -994,6 +1030,7 @@ app.post('/vertaal-concept', async (req, res) => {
 });
 
 app.post('/genereer-concept', async (req, res) => {
+  try {
   const { ticketId, instructie } = req.body;
 
   const [ticketResp, commentsResp] = await Promise.all([
@@ -1023,7 +1060,7 @@ app.post('/genereer-concept', async (req, res) => {
     },
     body: JSON.stringify({
       model: 'claude-sonnet-5-5',
-      max_tokens: 2000,
+      max_tokens: 4000,
       messages: [{
         role: 'user',
         content: `Je bent een professionele medewerker van Latour Tuinmeubelen. Stel een antwoord op voor onderstaand ticket.\n\nOnderwerp: ${ticket.subject}\n\nGesprek:\n${gesprek}\n\nExtra context van de medewerker: ${instructie}\n\nGeef alleen het antwoord zelf terug, geen uitleg, geen markdown, geen afsluiting.`
@@ -1032,16 +1069,21 @@ app.post('/genereer-concept', async (req, res) => {
   });
 
   const claudeData = await claudeResponse.json();
-  const antwoord = claudeData.content[0].text;
+  const antwoord = haalTekst(claudeData, 'genereer-concept');
 
   // Log concept gegenereerd
   const agentIdGen = req.body.agentId || 'onbekend';
   getTicketMeta(ticketId).then(meta => logAgentEvent(agentIdGen, ticketId, 'generated', meta));
 
   res.json({ antwoord });
+  } catch(e) {
+    console.error('[genereer-concept] mislukt:', e.message);
+    res.status(500).json({ fout: 'Er kon geen concept worden gemaakt. Probeer het opnieuw.' });
+  }
 });
 
 app.post('/aanpassen', async (req, res) => {
+  try {
   const { ticketId, huidigAntwoord, instructie } = req.body;
 
   const ticketResponse = await fetch(`https://${ZENDESK_SUBDOMAIN}.zendesk.com/api/v2/tickets/${ticketId}.json`, {
@@ -1061,7 +1103,7 @@ app.post('/aanpassen', async (req, res) => {
     },
     body: JSON.stringify({
       model: 'claude-sonnet-5-5',
-      max_tokens: 1000,
+      max_tokens: 4000,
       messages: [{
         role: 'user',
         content: `Dit is het originele ticket:\nOnderwerp: ${ticket.subject}\n\n${ticket.description}\n\nDit is het huidige conceptantwoord:\n${huidigAntwoord}\n\nPas het antwoord aan op basis van deze instructie: ${instructie}\n\nGeef alleen het aangepaste antwoord terug, zonder uitleg.`
@@ -1070,9 +1112,13 @@ app.post('/aanpassen', async (req, res) => {
   });
 
   const claudeData = await claudeResponse.json();
-  const antwoord = claudeData.content[0].text;
+  const antwoord = haalTekst(claudeData, 'aanpassen');
 
   res.json({ antwoord });
+  } catch(e) {
+    console.error('[aanpassen] mislukt:', e.message);
+    res.status(500).json({ fout: 'Er kon geen concept worden gemaakt. Probeer het opnieuw.' });
+  }
 });
 
 app.post('/reply', async (req, res) => {
