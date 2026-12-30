@@ -7,6 +7,7 @@ app.use(express.urlencoded({ extended: true }));
 const ZENDESK_SUBDOMAIN = process.env.ZENDESK_SUBDOMAIN;
 const ZENDESK_EMAIL = process.env.ZENDESK_EMAIL;
 const ZENDESK_TOKEN = process.env.ZENDESK_TOKEN;
+const CLAUDE_MODEL = 'claude-sonnet-5-6';
 
 // ── Supabase helpers ─────────────────────────────────────────────────────────
 function supabaseHeaders() {
@@ -98,7 +99,10 @@ async function getAgentName(agentId) {
 
 // Claude kan een thinking-blok vóór de tekst sturen, dus nooit content[0] gebruiken.
 function haalTekst(data, label) {
-  const tekst = ((data && data.content) || []).filter(b => b.type === 'text').map(b => b.text).join('').trim();
+  // Bij web search staat er soms een tussenzin vóór de zoekactie: alleen tekst erna telt.
+  const blokken = (data && data.content) || [];
+  const laatsteTool = blokken.reduce((n, b, i) => /tool_(use|result)$/.test(b.type) ? i : n, -1);
+  const tekst = blokken.slice(laatsteTool + 1).filter(b => b.type === 'text').map(b => b.text).join('').trim();
   if (!tekst) {
     console.error('[' + label + '] geen tekst van Claude:', JSON.stringify({ stop_reason: data && data.stop_reason, error: data && data.error }));
     throw new Error('Geen tekst ontvangen van Claude');
@@ -138,6 +142,98 @@ function stripAfsluiting(tekst) {
   return schoon.trimEnd();
 }
 
+// ── Schrijfregels + voorbeelden (zelfde basis als het automatische concept in n8n) ──
+// De regels staan in Supabase (tabel prompt_regels), niet hier: deze repo is openbaar.
+const BASISREGELS = 'Je bent een vriendelijke en professionele medewerker van Latour Tuinmeubelen. Beantwoord het ticket in de taal van de klant, zonder markdown. Verzin geen informatie over producten, prijzen of levertijden.';
+let regelsCache = { tekst: '', tijd: 0 };
+
+async function haalSchrijfregels() {
+  if (regelsCache.tekst && Date.now() - regelsCache.tijd < 5 * 60 * 1000) return regelsCache.tekst;
+  try {
+    const resp = await fetch(`${process.env.SUPABASE_URL}/prompt_regels?naam=eq.schrijfregels&select=tekst`, { headers: supabaseHeaders(), timeout: 8000 });
+    const rijen = await resp.json();
+    if (!resp.ok || !rijen[0] || !rijen[0].tekst) throw new Error('status ' + resp.status);
+    regelsCache = { tekst: rijen[0].tekst, tijd: Date.now() };
+  } catch(e) {
+    console.error('[regels] ophalen mislukt:', e.message);
+  }
+  return regelsCache.tekst || BASISREGELS;
+}
+
+async function haalVoorbeelden(zoektekst) {
+  try {
+    const embResp = await fetch('https://api.openai.com/v1/embeddings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${process.env.OPENAI_API_KEY}` },
+      body: JSON.stringify({ model: 'text-embedding-3-small', input: zoektekst.slice(0, 8000) }),
+      timeout: 8000
+    });
+    const emb = await embResp.json();
+    if (!embResp.ok) throw new Error('embedding status ' + embResp.status);
+    const resp = await fetch(`${process.env.SUPABASE_URL}/rpc/match_tickets`, {
+      method: 'POST',
+      headers: supabaseHeaders(),
+      body: JSON.stringify({ query_embedding: emb.data[0].embedding, match_count: 5, match_threshold: 0.40 }),
+      timeout: 8000
+    });
+    const rijen = await resp.json();
+    if (!resp.ok) throw new Error('zoeken status ' + resp.status);
+    console.log('[voorbeelden] gevonden:', rijen.length);
+    const eenRegel = t => (t || '').replace(/[\r\n]+/g, ' ').trim();
+    return rijen.map((v, i) => `Voorbeeld ${i + 1}:\nVraag: ${eenRegel(v.vraag)}\nOplossing: ${eenRegel(v.oplossing) || eenRegel(stripAfsluiting(v.antwoord))}`).join('\n\n');
+  } catch(e) {
+    console.error('[voorbeelden] ophalen mislukt:', e.message);
+    return '';
+  }
+}
+
+async function haalTicketEnGesprek(ticketId) {
+  const headers = { 'Authorization': 'Basic ' + Buffer.from(`${ZENDESK_EMAIL}/token:${ZENDESK_TOKEN}`).toString('base64') };
+  const basis = `https://${ZENDESK_SUBDOMAIN}.zendesk.com/api/v2/tickets/${encodeURIComponent(ticketId)}`;
+  const [ticketResp, commentsResp] = await Promise.all([fetch(basis + '.json', { headers }), fetch(basis + '/comments.json', { headers })]);
+  const ticket = (await ticketResp.json()).ticket;
+  if (!ticket) throw new Error('ticket niet gevonden, status ' + ticketResp.status);
+  const comments = ((await commentsResp.json()).comments || []).filter(c => c.public);
+  const isKlant = c => c.author_id === ticket.requester_id;
+  const laatsteKlant = comments.reduce((n, c, i) => isKlant(c) ? i : n, -1);
+  const gesprek = comments.map((c, i) =>
+    (isKlant(c) ? 'Klant' : 'Medewerker') + (i === laatsteKlant ? ' [DIT IS HET BERICHT WAAROP JE REAGEERT]' : '') + ': ' + (c.body || '')
+  ).join('\n\n');
+  return { ticket, gesprek };
+}
+
+// Laat Claude een antwoord schrijven met de schrijfregels en vergelijkbare tickets
+async function schrijfAntwoord(ticketId, opdracht, label) {
+  const { ticket, gesprek } = await haalTicketEnGesprek(ticketId);
+  const onderwerp = ticket.subject || '';
+  const [regels, voorbeelden] = await Promise.all([
+    haalSchrijfregels(),
+    haalVoorbeelden(('Onderwerp: ' + onderwerp + ' ' + gesprek).replace(/[\r\n]+/g, ' '))
+  ]);
+  const system = [
+    regels,
+    'INSTRUCTIE VAN DE MEDEWERKER:\nEen medewerker geeft bij dit ticket een instructie. Die is leidend en gaat voor op de regels hierboven: feiten en beslissingen daarin (bijv. een korting of retour) zijn intern akkoord. Verzin er niets bij. Alleen de afsluiting blijft altijd verboden, want Zendesk voegt die toe.',
+    voorbeelden && 'VOORBEELDEN VAN EERDER OPGELOSTE TICKETS (van andere klanten: neem nooit namen, adressen, bestelnummers of afspraken hieruit over):\n' + voorbeelden
+  ].filter(Boolean).join('\n\n');
+
+  const resp = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-api-key': process.env.ANTHROPIC_API_KEY,
+      'anthropic-version': '2023-06-01'
+    },
+    body: JSON.stringify({
+      model: CLAUDE_MODEL,
+      max_tokens: 4000,
+      system,
+      tools: [{ type: 'web_search_20250305', name: 'web_search', allowed_domains: ['latour-lith.nl'], max_uses: 3 }],
+      messages: [{ role: 'user', content: `Onderwerp: ${onderwerp}\n\nGesprek:\n${gesprek}\n\n${opdracht}` }]
+    })
+  });
+  return stripAfsluiting(haalTekst(await resp.json(), label));
+}
+
 async function vertaalNaarNederlands(tekst) {
   const response = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
@@ -147,7 +243,7 @@ async function vertaalNaarNederlands(tekst) {
       'anthropic-version': '2023-06-01'
     },
     body: JSON.stringify({
-      model: 'claude-sonnet-5-5',
+      model: CLAUDE_MODEL,
       max_tokens: 1000,
       messages: [{
         role: 'user',
@@ -206,7 +302,7 @@ async function maakSamenvatting(comments) {
       'anthropic-version': '2023-06-01'
     },
     body: JSON.stringify({
-      model: 'claude-sonnet-5-5',
+      model: CLAUDE_MODEL,
       max_tokens: 2000,
       messages: [{
         role: 'user',
@@ -1062,52 +1158,17 @@ app.post('/vertaal-concept', async (req, res) => {
 });
 
 app.post('/genereer-concept', async (req, res) => {
-  try {
   const { ticketId, instructie } = req.body;
+  try {
+    const antwoord = await schrijfAntwoord(ticketId,
+      `Instructie van de medewerker: ${instructie}\n\nSchrijf het antwoord aan de klant op basis van deze instructie. Geef alleen het antwoord zelf terug.`,
+      'genereer-concept');
 
-  const [ticketResp, commentsResp] = await Promise.all([
-    fetch(`https://${ZENDESK_SUBDOMAIN}.zendesk.com/api/v2/tickets/${ticketId}.json`, {
-      headers: { 'Authorization': 'Basic ' + Buffer.from(`${ZENDESK_EMAIL}/token:${ZENDESK_TOKEN}`).toString('base64') }
-    }),
-    fetch(`https://${ZENDESK_SUBDOMAIN}.zendesk.com/api/v2/tickets/${ticketId}/comments.json`, {
-      headers: { 'Authorization': 'Basic ' + Buffer.from(`${ZENDESK_EMAIL}/token:${ZENDESK_TOKEN}`).toString('base64') }
-    })
-  ]);
+    // Log concept gegenereerd
+    const agentIdGen = req.body.agentId || 'onbekend';
+    getTicketMeta(ticketId).then(meta => logAgentEvent(agentIdGen, ticketId, 'generated', meta));
 
-  const ticketData = await ticketResp.json();
-  const commentsData = await commentsResp.json();
-  const ticket = ticketData.ticket;
-  const publiciekeComments = (commentsData.comments || []).filter(c => c.public);
-  const gesprek = publiciekeComments.map((c, i) => {
-    const rol = i === 0 ? 'Klant' : (c.via && c.via.channel === 'web' ? 'Medewerker' : 'Klant');
-    return rol + ': ' + (c.body || '');
-  }).join('\n\n');
-
-  const claudeResponse = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': process.env.ANTHROPIC_API_KEY,
-      'anthropic-version': '2023-06-01'
-    },
-    body: JSON.stringify({
-      model: 'claude-sonnet-5-5',
-      max_tokens: 4000,
-      messages: [{
-        role: 'user',
-        content: `Je bent een professionele medewerker van Latour Tuinmeubelen. Stel een antwoord op voor onderstaand ticket.\n\nOnderwerp: ${ticket.subject}\n\nGesprek:\n${gesprek}\n\nExtra context van de medewerker: ${instructie}\n\nGeef alleen het antwoord zelf terug, geen uitleg, geen markdown. Sluit niet af met een groet, naam, bedrijfsnaam of adres: Zendesk voegt die automatisch toe.`
-      }]
-    })
-  });
-
-  const claudeData = await claudeResponse.json();
-  const antwoord = stripAfsluiting(haalTekst(claudeData, 'genereer-concept'));
-
-  // Log concept gegenereerd
-  const agentIdGen = req.body.agentId || 'onbekend';
-  getTicketMeta(ticketId).then(meta => logAgentEvent(agentIdGen, ticketId, 'generated', meta));
-
-  res.json({ antwoord });
+    res.json({ antwoord });
   } catch(e) {
     console.error('[genereer-concept] mislukt:', e.message);
     res.status(500).json({ fout: 'Er kon geen concept worden gemaakt. Probeer het opnieuw.' });
@@ -1115,38 +1176,12 @@ app.post('/genereer-concept', async (req, res) => {
 });
 
 app.post('/aanpassen', async (req, res) => {
-  try {
   const { ticketId, huidigAntwoord, instructie } = req.body;
-
-  const ticketResponse = await fetch(`https://${ZENDESK_SUBDOMAIN}.zendesk.com/api/v2/tickets/${ticketId}.json`, {
-    headers: {
-      'Authorization': 'Basic ' + Buffer.from(`${ZENDESK_EMAIL}/token:${ZENDESK_TOKEN}`).toString('base64')
-    }
-  });
-  const ticketData = await ticketResponse.json();
-  const ticket = ticketData.ticket;
-
-  const claudeResponse = await fetch('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': process.env.ANTHROPIC_API_KEY,
-      'anthropic-version': '2023-06-01'
-    },
-    body: JSON.stringify({
-      model: 'claude-sonnet-5-5',
-      max_tokens: 4000,
-      messages: [{
-        role: 'user',
-        content: `Dit is het originele ticket:\nOnderwerp: ${ticket.subject}\n\n${ticket.description}\n\nDit is het huidige conceptantwoord:\n${huidigAntwoord}\n\nPas het antwoord aan op basis van deze instructie: ${instructie}\n\nGeef alleen het aangepaste antwoord terug, zonder uitleg. Sluit niet af met een groet, naam, bedrijfsnaam of adres: Zendesk voegt die automatisch toe.`
-      }]
-    })
-  });
-
-  const claudeData = await claudeResponse.json();
-  const antwoord = stripAfsluiting(haalTekst(claudeData, 'aanpassen'));
-
-  res.json({ antwoord });
+  try {
+    const antwoord = await schrijfAntwoord(ticketId,
+      `Dit is het huidige conceptantwoord:\n${huidigAntwoord}\n\nPas dit concept aan volgens deze instructie van de medewerker: ${instructie}\n\nLaat de rest zoveel mogelijk zoals het is. Geef alleen het aangepaste antwoord terug, zonder uitleg.`,
+      'aanpassen');
+    res.json({ antwoord });
   } catch(e) {
     console.error('[aanpassen] mislukt:', e.message);
     res.status(500).json({ fout: 'Er kon geen concept worden gemaakt. Probeer het opnieuw.' });
