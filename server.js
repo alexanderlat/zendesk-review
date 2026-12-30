@@ -106,6 +106,38 @@ function haalTekst(data, label) {
   return tekst;
 }
 
+// Zendesk zet de groet en handtekening er zelf onder: haal die van Claude altijd weg.
+const GROET = '(?:met (?:(?:heel |zeer )?(?:vriendelijke|hartelijke|warme) )?groet(?:en|jes)?|(?:vriendelijke|hartelijke|warme) groet(?:en|jes)?|groet(?:en|jes)?|mvg|m\\.v\\.g\\.?|hoogachtend|(?:mit )?(?:(?:freundliche[nmr]?|herzliche[nmr]?|beste[nmr]?|viele|vielen|liebe|lieben|sch(?:ö|oe)ne) )(?:gr(?:ü|ue)(?:ß|ss)en?|gru(?:ß|ss))|mfg|hochachtungsvoll|(?:with )?(?:kind|best|warm|kindest|warmest) regards|regards|yours (?:sincerely|faithfully|truly)|sincerely(?: yours)?|(?:bien )?cordialement|(?:meilleures|sinc(?:è|e)res) salutations)';
+const GROET_REGEL = new RegExp('^[\\s*_]*' + GROET + '[\\s*_]*(?:[,.!]|$|(?:namens|van|from|von)\\s)', 'i');
+const GROET_INLINE = new RegExp('([.!?])[ \\t]+' + GROET + '[ \\t]*(?:,[^\\n.!?]{0,80})?[.!]?$', 'i');
+const NAAM_REGEL = /^[\s*_]*(?:(?:het )?team (?:van )?)?latour(?: tuinmeubelen)?[\s*_.,]*$/i;
+const ADRES_REGEL = /^[\s*_]*(?:mgr\.? bekkersstraat 7|5397 ?ej lith)[\s*_.,]*$/i;
+
+function stripAfsluiting(tekst) {
+  let regels = (tekst || '').replace(/\r\n/g, '\n').trimEnd().split('\n');
+
+  // Groetregel met daarna hooguit een handtekening (korte regels)
+  const start = regels.findIndex((regel, i) => {
+    if (!GROET_REGEL.test(regel)) return false;
+    const rest = regels.slice(i + 1).filter(x => x.trim());
+    return rest.length <= 10 && rest.every(x => x.trim().length <= 80);
+  });
+  if (start !== -1) regels = regels.slice(0, start);
+
+  // Groet achter de laatste zin, op dezelfde regel
+  let schoon = regels.join('\n').trimEnd().replace(GROET_INLINE, '$1');
+
+  // Losse ondertekening zonder groet; een adres dat bij de uitleg hoort ("Ons adres is:") blijft staan
+  regels = schoon.split('\n');
+  let i = regels.length;
+  while (i > 0 && (!regels[i - 1].trim() || ADRES_REGEL.test(regels[i - 1]))) i--;
+  if (i > 0 && NAAM_REGEL.test(regels[i - 1])) {
+    const ervoor = regels.slice(0, i - 1).join('\n').trimEnd();
+    if (!ervoor.endsWith(':')) schoon = ervoor;
+  }
+  return schoon.trimEnd();
+}
+
 async function vertaalNaarNederlands(tekst) {
   const response = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
@@ -244,7 +276,7 @@ app.get('/ticket/:id', async (req, res) => {
   const laatsteBericht = publiciekeComments.length > 0 ? publiciekeComments[publiciekeComments.length - 1].body || '' : ticket.description || '';
   const conceptRaw = decodeURIComponent(req.query.concept || '').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]*>/g, '');
   const needsInput = conceptRaw.trim() === 'NEEDS_INPUT' || conceptRaw.trim() === '';
-  const conceptTekst = needsInput ? '' : conceptRaw;
+  const conceptTekst = needsInput ? '' : stripAfsluiting(conceptRaw);
 
   // Log concept gegenereerd (alleen als er een concept is, niet bij needs-input)
   if (!needsInput && agentId) {
@@ -1063,13 +1095,13 @@ app.post('/genereer-concept', async (req, res) => {
       max_tokens: 4000,
       messages: [{
         role: 'user',
-        content: `Je bent een professionele medewerker van Latour Tuinmeubelen. Stel een antwoord op voor onderstaand ticket.\n\nOnderwerp: ${ticket.subject}\n\nGesprek:\n${gesprek}\n\nExtra context van de medewerker: ${instructie}\n\nGeef alleen het antwoord zelf terug, geen uitleg, geen markdown, geen afsluiting.`
+        content: `Je bent een professionele medewerker van Latour Tuinmeubelen. Stel een antwoord op voor onderstaand ticket.\n\nOnderwerp: ${ticket.subject}\n\nGesprek:\n${gesprek}\n\nExtra context van de medewerker: ${instructie}\n\nGeef alleen het antwoord zelf terug, geen uitleg, geen markdown. Sluit niet af met een groet, naam, bedrijfsnaam of adres: Zendesk voegt die automatisch toe.`
       }]
     })
   });
 
   const claudeData = await claudeResponse.json();
-  const antwoord = haalTekst(claudeData, 'genereer-concept');
+  const antwoord = stripAfsluiting(haalTekst(claudeData, 'genereer-concept'));
 
   // Log concept gegenereerd
   const agentIdGen = req.body.agentId || 'onbekend';
@@ -1106,13 +1138,13 @@ app.post('/aanpassen', async (req, res) => {
       max_tokens: 4000,
       messages: [{
         role: 'user',
-        content: `Dit is het originele ticket:\nOnderwerp: ${ticket.subject}\n\n${ticket.description}\n\nDit is het huidige conceptantwoord:\n${huidigAntwoord}\n\nPas het antwoord aan op basis van deze instructie: ${instructie}\n\nGeef alleen het aangepaste antwoord terug, zonder uitleg.`
+        content: `Dit is het originele ticket:\nOnderwerp: ${ticket.subject}\n\n${ticket.description}\n\nDit is het huidige conceptantwoord:\n${huidigAntwoord}\n\nPas het antwoord aan op basis van deze instructie: ${instructie}\n\nGeef alleen het aangepaste antwoord terug, zonder uitleg. Sluit niet af met een groet, naam, bedrijfsnaam of adres: Zendesk voegt die automatisch toe.`
       }]
     })
   });
 
   const claudeData = await claudeResponse.json();
-  const antwoord = haalTekst(claudeData, 'aanpassen');
+  const antwoord = stripAfsluiting(haalTekst(claudeData, 'aanpassen'));
 
   res.json({ antwoord });
   } catch(e) {
