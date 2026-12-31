@@ -1,6 +1,13 @@
 const express = require('express');
 const fetch = require('node-fetch');
 const app = express();
+
+// Express 4 vangt fouten in async routes niet op: zonder dit stopt de hele server bij één fout.
+for (const methode of ['get', 'post']) {
+  const origineel = app[methode].bind(app);
+  app[methode] = (pad, ...handlers) => origineel(pad, ...handlers.map(h =>
+    typeof h !== 'function' ? h : (req, res, next) => Promise.resolve().then(() => h(req, res, next)).catch(next)));
+}
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
@@ -370,7 +377,8 @@ app.get('/ticket/:id', async (req, res) => {
   const publiciekeComments = (commentsData.comments || []).filter(c => c.public);
   const heeftMeerdereReacties = publiciekeComments.length > 3;
   const laatsteBericht = publiciekeComments.length > 0 ? publiciekeComments[publiciekeComments.length - 1].body || '' : ticket.description || '';
-  const conceptRaw = decodeURIComponent(req.query.concept || '').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]*>/g, '');
+  // Express heeft de URL al gedecodeerd: nogmaals decoderen crasht op een % in de tekst
+  const conceptRaw = String(req.query.concept || '').replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]*>/g, '');
   const needsInput = conceptRaw.trim() === 'NEEDS_INPUT' || conceptRaw.trim() === '';
   const conceptTekst = needsInput ? '' : stripAfsluiting(conceptRaw);
 
@@ -1726,6 +1734,16 @@ app.get('/stats', async (req, res) => {
 </script>
 </body>
 </html>`);
+});
+
+// Vangnet: toon een nette melding in plaats van te crashen
+app.use((err, req, res, next) => {
+  console.error('[fout]', req.method, req.path, err.message);
+  if (res.headersSent) return next(err);
+  if (req.method === 'GET' && req.path.startsWith('/ticket/')) {
+    return res.status(500).send('<p style="font-family:sans-serif;padding:2rem">Het ticket kon niet worden geladen. Sluit dit venster en probeer het opnieuw.</p>');
+  }
+  res.status(err.status || 500).json({ fout: 'Er ging iets mis. Probeer het opnieuw.' });
 });
 
 app.listen(process.env.PORT || 3000, () => {
